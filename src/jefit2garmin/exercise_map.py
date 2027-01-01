@@ -14,7 +14,8 @@ Format (also in docs/DESIGN.md):
     d_000000000217 = { jefit = "Machine Hip Adduction", category = "", name = "" }
 
 `category = ""` means not mapped yet (left out, with a warning). `name = ""` means the generic
-entry for the category. The app only ever appends to `[unreviewed]`, which must stay last.
+entry for the category. The app appends to `[unreviewed]`, which must stay last, and
+changes a line only on an answer to the Telegram bot.
 
 Under the user's file sits the built-in map (builtin_exercise_map.toml, shipped with the code):
 mappings for Jefit's built-in exercises, in a single [base] section with the same line format.
@@ -27,7 +28,9 @@ from __future__ import annotations
 
 import difflib
 import json
+import os
 import re
+import shutil
 import tomllib
 from dataclasses import dataclass, field
 from datetime import date, datetime, timezone
@@ -73,8 +76,8 @@ TEMPLATE = f"""\
 #   [unreviewed]  New exercises added by jefit2garmin. Move lines out once checked.
 #                 Must stay the last section: new lines are appended to the end.
 #
-# jefit2garmin only ever appends to this file. It never edits, moves or removes
-# your lines or comments. Delete a line and the exercise goes back to the built-in
+# jefit2garmin only appends to this file, and changes a line only when you answer its
+# Telegram bot about that exercise. It never touches your comments. Delete a line and the exercise goes back to the built-in
 # mapping, or is re-added here the next time it appears in a workout.
 
 format_version = {FORMAT_VERSION}
@@ -291,6 +294,41 @@ class ExerciseMap:
         with self.path.open("a", encoding="utf-8") as f:
             f.write("\n".join(out) + "\n")
 
+    def set_mapping(self, exercise_id: str, label: str, category: str | None, name: str | None) -> None:
+        """Write the user's answer for one exercise to the file; no category = move it to [skip].
+
+        Every other line stays as it is. The new text is read back before it replaces the file.
+
+        Raises:
+            ExerciseMapError: The line can't be found or the result would be invalid; the file is
+                unchanged.
+        """
+        text = self.path.read_text(encoding="utf-8-sig")
+        line = (f"{exercise_id} = {{ jefit = {_toml(label)}, category = {_toml(category or '')}, "
+                f"name = {_toml(name or '')} }}") if category else f"{exercise_id} = {_toml(label)}"
+        old = re.compile(rf'^[ \t]*"?{re.escape(exercise_id)}"?[ \t]*=.*$', flags=re.M)
+        if category and exercise_id in self.entries:
+            text, count = old.subn(lambda _: line, text)
+        else:
+            if exercise_id in self.entries or exercise_id in self.skipped:
+                text = re.sub(old.pattern + r"\n?", "", text, flags=re.M)
+            section = "exercises" if category else "skip"
+            text, count = re.subn(rf"^[ \t]*\[{section}\].*$", lambda m: f"{m[0]}\n{line}", text, flags=re.M)
+        if count != 1:
+            raise ExerciseMapError(f"{self.path.name}: can't change {exercise_id}; edit its line by hand")
+
+        new = self.path.with_suffix(".new")
+        new.write_text(text, encoding="utf-8")
+        shutil.copymode(self.path, new)
+        try:
+            written = ExerciseMap(new, builtin={})
+            if written.garmin_exercise_for(exercise_id) != ((category, name or None) if category else None):
+                raise ExerciseMapError(f"{self.path.name}: can't change {exercise_id}; edit its line by hand")
+        except ExerciseMapError:
+            new.unlink()
+            raise
+        os.replace(new, self.path)
+
     # -- reading the file -------------------------------------------------------------------
 
     def _read(self) -> None:
@@ -419,6 +457,15 @@ def _similarity(a: frozenset[str], b: frozenset[str]) -> float:
     overlap = len(a & b) / len(a | b)
     ratio = difflib.SequenceMatcher(None, " ".join(sorted(a)), " ".join(sorted(b))).ratio()
     return (overlap + ratio) / 2
+
+
+def words_match(typed: str, name: str) -> float:
+    """How well `typed`, perhaps only part of a name, matches `name`: 0 to 1."""
+    a, b = _words(typed), _words(name)
+    if not a:
+        return 0.0
+    found = sum(any(word.startswith(part) for word in b) for part in a) / len(a)
+    return 0.7 * found + 0.3 * _similarity(a, b) if found else 0.0
 
 
 def _toml(value: str) -> str:

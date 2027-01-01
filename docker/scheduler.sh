@@ -13,6 +13,11 @@ while true; do
     code=$?
     echo "$code" > /tmp/last_exit
     [ "$code" -eq 0 ] || echo "--- RUN FAILED (exit code $code); next try in $interval minutes"
+    if [ -n "${TELEGRAM_BOT_TOKEN:-}" ]; then
+        jefit2garmin --telegram-wait $((interval * 60)) "$code" &
+        wait $!
+        case $? in 0|10) continue ;; esac  # 10: an exercise was just mapped
+    fi
     sleep $((interval * 60)) &
     wait $!
 done

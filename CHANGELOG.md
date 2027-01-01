@@ -20,6 +20,8 @@ Version numbers are MAJOR.MINOR.PATCH:
 - A Jefit response in an unexpected format is an error instead of "no workouts".
 - `--dry-run` lists the target activity, exercises, reps and weights.
 - New: `--latest`, and `not_before` in `[sync]`.
+- New, optional: a Telegram bot asks which Garmin exercise a new Jefit exercise is, and says when
+  syncing fails (`sh docker/telegram-login.sh`).
 - Fixed: weights from metric Jefit accounts were sent 2.2 times too high. Jefit sends pounds for
   every account.
 

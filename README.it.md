@@ -9,10 +9,11 @@ stessa licenza (AGPL-3.0-or-later). Il [README originale](README.md), in inglese
 programma nel dettaglio. Differenze principali:
 
 - gira in Docker a intervalli regolari, configurato da un file `.env`;
-- aspetta 120 minuti dalla fine dell'allenamento prima di sincronizzarlo;
+- aspetta 120 minuti (modificabili) dalla fine dell'allenamento prima di sincronizzarlo;
 - non crea mai attività nuove: se manca quella dell'orologio, aspetta e lo scrive nel log;
 - il servizio usa solo i token Garmin salvati: la password Garmin non è scritta da nessuna parte;
 - se Jefit cambia formato si ferma con un errore, invece di dire "nessun allenamento";
+- un bot Telegram facoltativo chiede come abbinare gli esercizi nuovi e avvisa dei guasti;
 - il dry-run mostra l'attività di destinazione, gli esercizi, le ripetizioni e i pesi.
 
 Jefit e Garmin non offrono API ufficiali per questo uso: un loro cambiamento può interrompere il
@@ -93,6 +94,7 @@ Per fermarlo: `docker stop jefit2garmin`. Per riavviarlo: `docker start jefit2ga
 | `SYNC_INTERVAL_MINUTES` | `120` | minuti tra un giro e l'altro |
 | `SYNC_WINDOW_DAYS` | `28` | quanti giorni indietro guardare |
 | `SYNC_NOT_BEFORE` | vuoto | mai toccare allenamenti prima di questo giorno (`AAAA-MM-GG`) |
+| `TELEGRAM_BOT_TOKEN` | vuoto | codice del [bot Telegram](#bot-telegram); è un segreto |
 | `COMPOSE_PROFILES` | spento | `scheduler` attiva il servizio |
 
 Dopo ogni modifica al `.env` ridai `docker compose up -d`.
@@ -107,7 +109,7 @@ Vanno tutti dopo `docker compose run --rm cli`:
 | `--latest` | solo l'ultimo allenamento |
 | `--date 2027-01-15` | solo quel giorno |
 | `--since 2027-01-01` | da quel giorno in poi (ignora `SYNC_NOT_BEFORE`) |
-| `--no-wait` | non aspetta i 120 minuti |
+| `--no-wait` | non aspetta `SYNC_DELAY_MINUTES` |
 | `--overwrite-garmin-edits` | sostituisce anche le serie che hai corretto a mano su Garmin Connect |
 
 Senza quest'ultima opzione, le serie modificate a mano dopo un sync non vengono toccate.
@@ -123,6 +125,31 @@ editor di testo. Un esercizio mai visto viene aggiunto in fondo, sotto `[unrevie
 
 I valori validi sono elencati in `userdata/state/garmin_exercises.md`. Con `name = ""` si usa la
 voce generica della categoria.
+
+Un abbinamento aggiunto o cambiato dopo vale anche per gli allenamenti già caricati, se sono tra
+quelli che il servizio guarda ancora (`SYNC_WINDOW_DAYS`, `SYNC_NOT_BEFORE`).
+
+## Bot Telegram
+
+Facoltativo. Ti scrive quando un esercizio Jefit non ha un corrispondente su Garmin: tocchi uno dei
+nomi proposti, oppure scrivi parte del nome in inglese e scegli tra i risultati. L'allenamento si
+aggiorna subito dopo. Ti avvisa anche se il login scade o se la sincronizzazione fallisce tre volte
+di seguito.
+
+1. In Telegram apri [@BotFather](https://t.me/BotFather), manda `/newbot` e scegli nome e username.
+   Ti dà un codice (*token*): è una password, non condividerlo.
+2. Sul NAS, in un terminale:
+
+   ```bash
+   sh docker/telegram-login.sh
+   ```
+
+   Incolla il codice, poi apri sul telefono il link che compare e premi **Avvia**.
+
+Il bot risponde solo alla chat collegata con quel link. Per cambiare un abbinamento scrivigli
+`/cambia` e parte del nome Jefit, ad esempio `/cambia fly`. I nomi degli esercizi e il testo degli
+errori passano dai server di Telegram; login e token no. Il bot non apre porte sul NAS. Per
+spegnerlo svuota `TELEGRAM_BOT_TOKEN` e ridai `docker compose up -d`.
 
 ## Rifare il login Garmin
 
@@ -178,14 +205,14 @@ Il secondo è più dettagliato e comprende anche i comandi dati a mano.
 
 | Nel log | Cosa vuol dire | Cosa fare |
 |---|---|---|
-| `waiting until ... to sync it` | non sono ancora passati i 120 minuti | nulla |
+| `waiting until ... to sync it` | non sono ancora passati i minuti di attesa | nulla |
 | `no strength activity from the watch overlaps` | manca l'attività Forza dell'orologio a quell'ora | sincronizza l'orologio; controlla che l'attività sia di tipo Forza |
 | `the saved Garmin login is missing, expired or refused` | token Garmin non più validi | [rifai il login](#rifare-il-login-garmin) |
 | `rate limited by Garmin` | troppe richieste | aspetta; riprova da solo al giro dopo |
 | `auth/login: HTTP 4xx (check username and password)` | login Jefit rifiutato | `sh docker/jefit-login.sh`, poi `docker compose up -d` |
 | `JEFIT FORMAT CHANGED` | Jefit ha cambiato il sito | va aggiornato `src/jefit2garmin/clients/jefit.py`: cerca un aggiornamento del progetto originale |
 | `Jefit's calendar has a workout on this day, but Jefit returned none` | risposta di Jefit incoerente | se si ripete, come sopra |
-| `is not mapped; its sets were left out` | esercizio senza abbinamento | compila [`exercise_map.toml`](#esercizi) |
+| `is not mapped; its sets were left out` | esercizio senza abbinamento | rispondi al bot Telegram o compila [`exercise_map.toml`](#esercizi) |
 | `has invalid Garmin exercises` | riga sbagliata in `exercise_map.toml` | correggi la riga indicata |
 | `Garmin rejected the sets` | Garmin non accetta un abbinamento | i dettagli sono in `userdata/state/failed/` |
 | `were edited in Garmin Connect; not overwriting` | hai corretto le serie a mano | nulla, o `--overwrite-garmin-edits` |

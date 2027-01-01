@@ -17,6 +17,7 @@ from importlib.metadata import version
 from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
+from . import telegram_bot
 from .app import App
 from .clients.garmin import GarminClient, GarminError
 from .clients.jefit import JefitError
@@ -112,6 +113,13 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="delete userdata/state/ (sync record, caches, Garmin login), then stop; keeps config.toml and exercise_map.toml",
     )
+    parser.add_argument(
+        "--telegram-pair",
+        action="store_true",
+        help="link your Telegram chat to the bot whose token is in TELEGRAM_BOT_TOKEN, then stop",
+    )
+    # For docker/scheduler.sh: answer Telegram for SECONDS after a run that ended with CODE
+    parser.add_argument("--telegram-wait", nargs=2, type=int, metavar=("SECONDS", "CODE"), help=argparse.SUPPRESS)
     parser.add_argument("--version", action="version", version=f"%(prog)s {VERSION}")
     args = parser.parse_args(argv)
 
@@ -135,6 +143,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
 
     log_file = start_log(settings.log_dir)
+    if args.telegram_pair or args.telegram_wait:
+        return telegram(settings, args.telegram_wait)
     log.info("=== jefit2garmin %s: %s", VERSION, " ".join(sys.argv[1:] if argv is None else argv) or "(no options)")
 
     if args.reset:
@@ -172,6 +182,23 @@ def main(argv: list[str] | None = None) -> int:
     if report.failed:
         print(f"Details in {log_file}")
     return 2 if report.failed else 0
+
+
+def telegram(settings: Settings, wait: list[int] | None) -> int:
+    """--telegram-pair, or --telegram-wait when `wait` is given. Returns the exit code."""
+    token = os.environ.get("TELEGRAM_BOT_TOKEN", "").strip()
+    if not token:
+        print("error: TELEGRAM_BOT_TOKEN is not set", file=sys.stderr)
+        return 2
+    if wait:
+        return telegram_bot.wait(settings, token, *wait)
+    try:
+        state = telegram_bot.State(telegram_bot.state_file(settings))
+        return 0 if telegram_bot.pair(telegram_bot.TelegramApi(token), state) else 2
+    except telegram_bot.TelegramError as exc:
+        log.error("Telegram: %s", exc)
+        print(f"error: Telegram: {exc}", file=sys.stderr)
+        return 2
 
 
 def start_log(log_dir: Path) -> Path:
