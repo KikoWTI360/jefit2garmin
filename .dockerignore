@@ -1,0 +1,10 @@
+# Only what the image needs; above all, never .env or userdata/
+*
+!pyproject.toml
+!LICENSE
+!README.md
+!packaging/requirements.txt
+!src
+!docker/scheduler.sh
+**/__pycache__
+**/*.egg-info

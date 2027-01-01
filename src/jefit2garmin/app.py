@@ -29,9 +29,11 @@ from pathlib import Path
 
 from .clients.garmin import (
     Activity,
+    ExerciseSet,
     GarminClient,
     GarminError,
     GarminExerciseList,
+    GarminLoginNeededError,
     GarminNotFoundError,
     exercise_sets_payload,
 )
@@ -51,7 +53,7 @@ class Action(Enum):
     UPDATE = "update"  # replace the sets on an existing activity
     CREATE = "create"  # no watch activity: create one and add the sets
     MERGE = "merge"  # a watch activity appeared for one the app created: move the sets, delete ours
-    WAIT = "wait"  # no watch activity yet, and too recent to create one
+    WAIT = "wait"  # too soon after the workout, or no watch activity yet; looked at again next run
     SKIP = "skip"  # nothing to send, or the Garmin side must not be touched
 
 
@@ -105,7 +107,7 @@ class Report:
         Action.UPDATE: "updated",
         Action.CREATE: "created",
         Action.MERGE: "merged",
-        Action.WAIT: "waiting for watch",
+        Action.WAIT: "waiting",
         Action.SKIP: "skipped",
     }
 
@@ -281,13 +283,22 @@ class App:
         found = []
         for day in days:
             sessions = self.jefit.sessions_on(day, self.settings.time_zone)
+            if not sessions:
+                self.warn(f"{day}: Jefit's calendar has a workout on this day, but Jefit returned none; "
+                          "its format may have changed")
+            if self.options.latest:
+                sessions = sorted(sessions, key=lambda s: s.started_at)[-1:]
+                found += [(day, s) for s in sessions]
+                continue  # the day's other sessions weren't looked at, so none is "deleted"
             found += [(day, s) for s in sessions]
             self.warn_about_deleted_sessions(day, {s.id for s in sessions})
         return found
 
     def select_days(self) -> list[date]:
-        """Days with a Jefit workout: the date options, else the window plus missed days."""
+        """Days with a Jefit workout: the options, else the window plus missed days (from not_before on)."""
         workout_days = self.jefit.workout_dates(self.settings.time_zone)
+        if self.options.latest:
+            return workout_days[-1:]
         since, until = self.options.since, self.options.until
         if since or until:
             return [d for d in workout_days if (since is None or d >= since) and (until is None or d <= until)]
@@ -300,7 +311,8 @@ class App:
             earliest = date.fromisoformat(first_run) - timedelta(days=self.settings.window_days)
             synced = self.state.synced_days()
             selected += [d for d in workout_days if earliest <= d < window_start and d.isoformat() not in synced]
-        return sorted(selected)
+        not_before = self.settings.not_before
+        return sorted(d for d in selected if not_before is None or d >= not_before)
 
     def warn_about_deleted_sessions(self, day: date, session_ids: set[int]) -> None:
         for record in self.state.sessions_on(day.isoformat()):
@@ -453,6 +465,11 @@ class App:
     def decide(self, job: Job) -> Action:
         """Every rule for what happens to a session, in order."""
         record, workout = job.record, job.workout
+        due = workout.end + self.settings.sync_delay
+        if datetime.now(timezone.utc) < due and not self.options.no_wait:
+            self.out(f"{job.day}: workout ended at {self.local(workout.end)}; waiting until {self.local(due)} "
+                     f"to sync it ({self.settings.sync_delay_minutes} minutes after the end)")
+            return Action.WAIT
         if not workout.has_sets:
             return Action.SKIP  # nothing mapped to send
         if record and record.activity_deleted:
@@ -494,6 +511,11 @@ class App:
             job.watch_activity = watch_activity
             self._claimed[watch_activity.id] = job.session.id
             return Action.UPDATE
+        if not self.settings.create_activities:
+            self.warn(f"{job.day}: no strength activity from the watch overlaps the Jefit workout "
+                      f"({self.local(workout.start)}-{self.local(workout.end)}); nothing created, "
+                      "will look again on the next run")
+            return Action.WAIT
         if datetime.now(timezone.utc) - workout.end >= self.settings.create_after:
             return Action.CREATE
         self.out(f"{job.day}: no watch activity yet; will create one if none appears "
@@ -536,7 +558,48 @@ class App:
                 target = job.target_activity_id or "new activity"
                 self.out(f"[dry run] {job.day}: would {job.action.value} ({target}) "
                          f"with {job.workout.active_set_count} sets")
+                self.describe_target(job)
+                self.describe_sets(job.workout)
                 self.report.count(job.action)
+
+    def describe_target(self, job: Job) -> None:
+        """Dry run: the workout's times, and the Garmin activity whose sets would be replaced."""
+        workout = job.workout
+        self.out(f"    Jefit workout:   {self.local(workout.start)} to {self.local(workout.end)}")
+        activity_id = job.target_activity_id
+        if activity_id is None:
+            return
+        activity = job.watch_activity or next((a for a in self.watch_activities if a.id == activity_id), None)
+        if activity:
+            heart_rate = activity.raw.get("averageHR")
+            self.out(f"    Garmin activity: {self.local(activity.start)} to {self.local(activity.end)}, "
+                     f"\"{activity.name}\", average heart rate {round(heart_rate) if heart_rate else 'none'}")
+            others = [str(a.id) for a in self.watch_activities
+                      if a.id != activity_id and min(a.end, workout.end) > max(a.start, workout.start)]
+            if others:
+                self.warn(f"{job.day}: other strength activities overlap this workout too: {', '.join(others)}")
+        current = self.garmin_account.exercise_sets(activity_id)
+        active = sum(s.get("setType") == "ACTIVE" for s in current)
+        self.out(f"    would replace the {active} sets ({len(current)} entries with rests) it has now")
+
+    def describe_sets(self, workout: GarminWorkout) -> None:
+        """Dry run: every exercise with the reps and weights that would be sent, from the sets themselves."""
+        by_step: dict[int, list[ExerciseSet]] = {}
+        for s in workout.sets:
+            if s.kind == "ACTIVE":
+                by_step.setdefault(s.step, []).append(s)
+        for step, sets in by_step.items():
+            exercise_id = workout.step_exercises[step]
+            first = sets[0]
+            shown = self._garmin_list.display(first.category, first.name) if self._garmin_list else first.category
+            self.out(f"    {self.exercise_name(exercise_id)} ({exercise_id})  →  "
+                     f"{first.category}/{first.name or '(generic)'} \"{shown}\"")
+            self.out("        " + ", ".join(self.describe_set(s) for s in sets))
+
+    @staticmethod
+    def describe_set(s: ExerciseSet) -> str:
+        what = f"{s.reps} reps" if s.reps is not None else f"{s.duration_s:.0f} s"
+        return what if s.weight_g is None else f"{what} x {round(s.weight_g / 1000, 2):g} kg"
 
     def confirm_creates(self, jobs: list[Job]) -> bool:
         creates = sum(job.action == Action.CREATE for job in jobs)
@@ -566,6 +629,8 @@ class App:
                 self.state.save_session(job.record)
             self.out(f"{job.day}: Garmin activity was deleted; not recreating it")
             self.report.count(Action.SKIP)
+        except GarminLoginNeededError:
+            raise  # nothing else can be synced either
         except GarminError as exc:
             self.report.failed += 1
             self.report_failure(job, exc)
@@ -697,6 +762,10 @@ class App:
         except JefitError:
             found = None
         return found.name if found else "?"
+
+    def local(self, moment: datetime) -> str:
+        """A time as shown in messages, in the user's time zone."""
+        return f"{moment.astimezone(self.settings.time_zone):%Y-%m-%d %H:%M}"
 
     def today(self) -> date:
         return datetime.now(self.settings.time_zone).date()

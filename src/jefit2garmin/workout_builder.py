@@ -16,7 +16,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta
 from functools import cached_property
 
@@ -44,6 +44,7 @@ class GarminWorkout:
     rest_timers: RestTimers  # the routine timers used; frozen in the sync record on first sync
     start: datetime
     end: datetime
+    step_exercises: list[str] = field(default_factory=list)  # Jefit exercise ID of each `step` in sets
 
     @property
     def has_sets(self) -> bool:
@@ -91,7 +92,15 @@ class WorkoutBuilder:
         else:
             sets, end = self._spread_evenly(planned, session)
         end = max(end, session.started_at + timedelta(seconds=session.total_time_s or 0))
-        return GarminWorkout(sets=sets, unmapped=unmapped, rest_timers=used_timers, start=session.started_at, end=end)
+        by_step = {p.step: p.log.exercise_id for p in planned}
+        return GarminWorkout(
+            sets=sets,
+            unmapped=unmapped,
+            rest_timers=used_timers,
+            start=session.started_at,
+            end=end,
+            step_exercises=[by_step.get(n, "?") for n in range(max(by_step, default=-1) + 1)],
+        )
 
     @staticmethod
     def rest_timers(session: Session, routine_day: RoutineDay | None) -> RestTimers:

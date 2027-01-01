@@ -22,7 +22,12 @@ from typing import Any, Callable, Literal
 from zoneinfo import ZoneInfo
 
 import requests
-from garminconnect import Garmin, GarminConnectNotFoundError, GarminConnectTooManyRequestsError
+from garminconnect import (
+    Garmin,
+    GarminConnectAuthenticationError,
+    GarminConnectNotFoundError,
+    GarminConnectTooManyRequestsError,
+)
 
 from .disk_cache import DiskCache
 
@@ -67,6 +72,10 @@ class GarminError(RuntimeError):
 
 class GarminNotFoundError(GarminError):
     """The activity asked for does not exist (for example, deleted in Garmin Connect)."""
+
+
+class GarminLoginNeededError(GarminError):
+    """The saved login tokens are missing or no longer accepted: the user has to log in again."""
 
 
 # --- Data ----------------------------------------------------------------------------------------
@@ -173,8 +182,8 @@ class GarminClient:
 
     def __init__(
         self,
-        email: str,
-        password: str,
+        email: str | None,
+        password: str | None,
         token_dir: Path,
         *,
         cache_dir: Path | None = None,
@@ -187,7 +196,8 @@ class GarminClient:
     ) -> None:
         """
         Args:
-            email, password: The Garmin Connect account.
+            email, password: The Garmin Connect account. None: only the saved tokens are used,
+                and a login with password is never tried (see login()).
             token_dir: Where login tokens are kept between runs.
             cache_dir: Folder for the local cache file; None keeps it in memory for one run.
             max_cache_age: Cached copies older than this are downloaded again.
@@ -216,10 +226,18 @@ class GarminClient:
         return self._api is not None
 
     def login(self) -> None:
-        """Use saved tokens if they work, otherwise log in with email and password."""
+        """Use saved tokens if they work, otherwise log in with email and password.
+
+        Tried once: repeating a login that Garmin refuses or rate-limits can lock the account.
+        Without a password the library can't reach Garmin's login at all, only use the tokens.
+
+        Raises:
+            GarminLoginNeededError: There is no password, and the tokens are missing or refused.
+            GarminError: The login failed, or Garmin couldn't be reached.
+        """
         self._token_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
         api = Garmin(self._email, self._password, prompt_mfa=self._prompt_mfa)
-        self._call("login", api.login, str(self._token_dir))
+        self._call("login", api.login, str(self._token_dir), retries=0)
         self._api = api
 
     # -- activities -------------------------------------------------------------------------
@@ -305,21 +323,29 @@ class GarminClient:
             self.login()
         return self._api
 
-    def _call(self, what: str, fn: Callable, *args: Any, **kwargs: Any) -> Any:
-        for attempt in range(self._max_retries + 1):
+    def _call(self, what: str, fn: Callable, *args: Any, retries: int | None = None, **kwargs: Any) -> Any:
+        retries = self._max_retries if retries is None else retries
+        for attempt in range(retries + 1):
             self._pace()
             log.debug("Garmin: %s%s", what, f" (attempt {attempt + 1})" if attempt else "")
             try:
                 return fn(*args, **kwargs)
             except GarminConnectTooManyRequestsError as exc:
-                if attempt == self._max_retries:
+                if attempt == retries:
                     raise GarminError(f"{what}: rate limited by Garmin, try again later") from exc
                 time.sleep(min(60.0, 2.0 ** (attempt + 2)))
             except GarminConnectNotFoundError as exc:
                 raise GarminNotFoundError(f"{what}: not found") from exc
+            except GarminConnectAuthenticationError as exc:
+                if self._password:
+                    raise GarminError(f"{what}: {exc}") from exc
+                raise GarminLoginNeededError(
+                    f"{what}: the saved Garmin login is missing, expired or refused ({exc}). Nothing was "
+                    "retried with a password. Log in again with: jefit2garmin --garmin-login"
+                ) from exc
             except Exception as exc:  # the library raises several types; report them uniformly
                 raise GarminError(f"{what}: {exc}") from exc
-        raise GarminError(f"{what}: gave up after {self._max_retries} retries")
+        raise GarminError(f"{what}: gave up after {retries} retries")
 
     def _pace(self) -> None:
         wait = self._last_request + self._min_interval - time.monotonic()

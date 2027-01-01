@@ -1,0 +1,38 @@
+# Settings and the Jefit login are in .env (copy .env.example); nothing secret belongs here.
+#
+#   docker compose run --rm cli --garmin-login    log in to Garmin (asks for password and MFA code)
+#   docker compose run --rm cli --dry-run         show what would be synced
+#   docker compose up -d                          start the scheduler, if .env has COMPOSE_PROFILES=scheduler
+
+x-app: &app
+  build: .
+  image: jefit2garmin:local
+  env_file: .env
+  environment:
+    TIME_ZONE: ${TIME_ZONE:-Europe/Rome}
+    TZ: ${TIME_ZONE:-Europe/Rome}
+  user: "${PUID:?set PUID in .env}:${PGID:?set PGID in .env}"
+  volumes:
+    - ./userdata:/app/userdata
+  cap_drop: [ALL]
+  security_opt: ["no-new-privileges:true"]
+
+services:
+  scheduler:
+    <<: *app
+    profiles: [scheduler]
+    container_name: jefit2garmin
+    entrypoint: ["scheduler"]
+    init: true
+    restart: unless-stopped
+    healthcheck:  # unhealthy = the last run failed; see the logs
+      test: ["CMD-SHELL", "[ ! -f /tmp/last_exit ] || [ \"$$(cat /tmp/last_exit)\" = 0 ]"]
+      interval: 5m
+      retries: 1
+    logging:
+      driver: json-file
+      options: {max-size: "1m", max-file: "3"}
+
+  cli:
+    <<: *app
+    profiles: [cli]

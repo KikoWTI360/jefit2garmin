@@ -26,6 +26,7 @@ import json
 import logging
 import time
 from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from collections.abc import Callable
 from datetime import date, datetime, timedelta, timezone
@@ -280,26 +281,37 @@ class JefitClient:
     @property
     def user_id(self) -> int:
         if self._user_id is None:
-            data = self._get_json(Endpoint.USER)["data"]
-            self._user_id = int(data["id"])
+            body = self._get_json(Endpoint.USER)
+            with _expected_format(Endpoint.USER):
+                self._user_id = int(body["data"]["id"])
         return self._user_id
 
     # -- workouts ---------------------------------------------------------------------------
 
     def workout_dates(self, tz: ZoneInfo) -> list[date]:
-        """Every local date with a logged workout, oldest first."""
+        """Every local date with a logged workout, oldest first.
+
+        Raises:
+            JefitError: The call failed, or the calendar isn't in the format expected. An empty
+                result always means that Jefit has no workouts.
+        """
         offset = datetime.now(tz).strftime("%z")  # e.g. -0700
         body = self._get_json(
             Endpoint.CALENDAR.format(user_id=self.user_id),
             params={"timezone_offset": f"{offset[:3]}:{offset[3:]}"},
         )
-        return sorted(date.fromisoformat(d["date"]) for d in body.get("data") or [] if d.get("has_logs"))
+        days = _data_list(body, "calendar")
+        with _expected_format("calendar"):
+            if days and not any("has_logs" in d for d in days):
+                raise KeyError("has_logs")
+            return sorted(date.fromisoformat(d["date"]) for d in days if d.get("has_logs"))
 
     def sessions_on(self, day: date, tz: ZoneInfo) -> list[Session]:
         """Sessions that started on `day` (local date in `tz`)."""
         start = int(datetime.combine(day, dtime.min, tz).timestamp())
         body = self._get_json(Endpoint.SESSIONS.format(user_id=self.user_id), params={"startDate": start})
-        sessions = [_session(s) for s in body.get("data") or []]
+        with _expected_format("sessions"):
+            sessions = [_session(s) for s in _data_list(body, "sessions")]
         # Whether startDate returns one day or everything after it is unverified; filter either way.
         return [s for s in sessions if s.started_at.astimezone(tz).date() == day]
 
@@ -357,14 +369,16 @@ class JefitClient:
     def custom_exercises(self) -> dict[str, Exercise]:
         """The user's own (`u_...`) exercises."""
         body = self._get_json(Endpoint.CUSTOM_EXERCISES)
-        return {e["id"]: _exercise(e) for e in body.get("data") or []}
+        with _expected_format("custom exercises"):
+            return {e["id"]: _exercise(e) for e in _data_list(body, "custom exercises")}
 
     def exercise_catalogue(self) -> dict[str, Exercise]:
         """Every built-in and custom exercise, from the history page's `preLoadedExercises`."""
         rows = self._get_page_data(Endpoint.HISTORY_PAGE)
         for node in _walk(rows):
             if isinstance(node, dict) and node.get("preLoadedExercises") and isinstance(node["preLoadedExercises"], dict):
-                return {k: _exercise(v) for k, v in node["preLoadedExercises"].items()}
+                with _expected_format("exercise catalogue"):
+                    return {k: _exercise(v) for k, v in node["preLoadedExercises"].items()}
         raise JefitError(f"exercise catalogue: preLoadedExercises not found on {Endpoint.HISTORY_PAGE}")
 
     # -- routines (cached) ------------------------------------------------------------------
@@ -395,7 +409,7 @@ class JefitClient:
             return None
         cached = self._cache.get(
             f"routine:{summary.id}",
-            lambda: self._get_json(Endpoint.ROUTINE.format(routine_id=summary.id), params=ROUTINE_PARAMS)["data"],
+            lambda: self._routine_data(summary.id),
             what=f"Jefit routine {summary.name}",
             errors=(JefitError,),
             needed_as_of=as_of,
@@ -424,9 +438,10 @@ class JefitClient:
                 continue
             days = node.get("days")
             if "day_count" in node and isinstance(days, list) and all(isinstance(d, dict) for d in days):
-                routines[node["id"]] = RoutineSummary(
-                    id=node["id"], name=_clean(node.get("name")), day_ids=tuple(d["id"] for d in days)
-                )
+                with _expected_format("routine index"):
+                    routines[node["id"]] = RoutineSummary(
+                        id=node["id"], name=_clean(node.get("name")), day_ids=tuple(d["id"] for d in days)
+                    )
             elif "timer" in node and "currentRoutine" in node:
                 default_rest = _int(node["timer"])
         if not routines:
@@ -437,8 +452,14 @@ class JefitClient:
 
     def routine(self, routine_id: str) -> Routine:
         """One routine with its days, exercises and per-set rest timers."""
-        data = self._get_json(Endpoint.ROUTINE.format(routine_id=routine_id), params=ROUTINE_PARAMS)["data"]
-        return _routine(data, datetime.now(timezone.utc))
+        return _routine(self._routine_data(routine_id), datetime.now(timezone.utc))
+
+    def _routine_data(self, routine_id: str) -> dict:
+        """The routine as Jefit returns it, checked to be one _routine() can read."""
+        body = self._get_json(Endpoint.ROUTINE.format(routine_id=routine_id), params=ROUTINE_PARAMS)
+        with _expected_format("routine"):
+            _routine(body["data"], datetime.now(timezone.utc))
+            return body["data"]
 
     # -- HTTP -------------------------------------------------------------------------------
 
@@ -447,7 +468,8 @@ class JefitClient:
 
     def _get_page_data(self, path: str) -> dict[str, Any]:
         resp = self._request("GET", path, headers={"rsc": "1"})
-        return parse_flight(resp.content)
+        with _expected_format(path):
+            return parse_flight(resp.content)
 
     def _request(
         self,
@@ -567,6 +589,31 @@ def _json(resp: requests.Response, call: str) -> dict:
     return body
 
 
+@contextmanager
+def _expected_format(call: str) -> Iterator[None]:
+    """Turn an error from reading a response into a JefitError saying the format has changed.
+
+    The fields read here are undocumented. If one is renamed, the run has to fail and say so:
+    carrying on would look like "no workouts", or send incomplete sets to Garmin.
+    """
+    try:
+        yield
+    except (KeyError, TypeError, ValueError, AttributeError, IndexError) as exc:
+        what = f"field {exc} is missing" if isinstance(exc, KeyError) else str(exc)
+        log.error("JEFIT FORMAT CHANGED in %s: %s", call, what)
+        raise JefitError(f"{call}: Jefit's response isn't in the expected format ({what}). Jefit has probably "
+                         "changed its website; clients/jefit.py needs an update. Nothing was synced from it") from exc
+
+
+def _data_list(body: dict, call: str) -> list[dict]:
+    """The list under "data"; anything else there is an error, not an empty list."""
+    with _expected_format(call):
+        data = body["data"]
+        if not isinstance(data, list):
+            raise TypeError(f"data is {type(data).__name__}, not a list")
+        return data
+
+
 def _clean(name: str | None) -> str:
     """Jefit names can carry trailing spaces and HTML entities (`90 &#176; ...`)."""
     return html.unescape(name or "").strip()
@@ -611,7 +658,14 @@ def _exercise(e: dict) -> Exercise:
     )
 
 
-def _log_set(s: dict) -> LogSet:
+# What each kind of set must have; a value may be null, but the field has to be there.
+REQUIRED_SET_FIELDS = {"weight_and_reps": ("reps", "weight"), "reps": ("reps",), "duration": ("duration",),
+                       "reps_and_duration": ("reps", "duration")}
+
+
+def _log_set(s: dict, record_type: str | None) -> LogSet:
+    for name in REQUIRED_SET_FIELDS.get(record_type or "", ()):
+        s[name]  # KeyError: see _expected_format
     return LogSet(
         index=_int(s.get("index")),
         logged_at=_utc(s.get("date")),
@@ -622,20 +676,24 @@ def _log_set(s: dict) -> LogSet:
     )
 
 
-def _exercise_log(log: dict, unit_system: str) -> ExerciseLog:
+def _exercise_log(log: dict, unit_system: str | None) -> ExerciseLog:
+    record_type = log["record_type"]
+    log_sets = (log.get("log_sets") if record_type == "cardio" else log["log_sets"]) or []
+    if not (log.get("unit_system") or unit_system):
+        raise KeyError("unit_system")  # guessing lb or kg would send wrong weights
     return ExerciseLog(
         exercise_id=log["exercise_id"],
         day_exercise_id=log.get("day_exercise_id"),
-        record_type=log.get("record_type"),
+        record_type=record_type,
         unit_system=log.get("unit_system") or unit_system,
         logged_at=_utc(log.get("date")),
-        sets=tuple(_log_set(s) for s in log.get("log_sets") or []),
+        sets=tuple(_log_set(s, record_type) for s in log_sets),
         raw=log,
     )
 
 
 def _session(s: dict) -> Session:
-    unit_system = s.get("unit_system") or "imperial"
+    unit_system = s.get("unit_system")
     return Session(
         id=int(s["id"]),
         day_id=s.get("day_id"),
@@ -643,8 +701,8 @@ def _session(s: dict) -> Session:
         total_time_s=_int(s.get("total_time")),
         workout_time_s=_int(s.get("workout_time")),
         rest_time_s=_int(s.get("rest_time")),
-        unit_system=unit_system,
-        logs=tuple(_exercise_log(log, unit_system) for log in s.get("logs") or []),
+        unit_system=unit_system or "",
+        logs=tuple(_exercise_log(log, unit_system) for log in s["logs"] or []),
         raw=s,
     )
 

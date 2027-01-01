@@ -6,7 +6,9 @@ main() parses the options and runs a sync through App, or `--reset` through rese
 from __future__ import annotations
 
 import argparse
+import getpass
 import logging
+import os
 import shutil
 import sys
 from collections.abc import Callable
@@ -16,7 +18,7 @@ from logging.handlers import RotatingFileHandler
 from pathlib import Path
 
 from .app import App
-from .clients.garmin import GarminError
+from .clients.garmin import GarminClient, GarminError
 from .clients.jefit import JefitError
 from .exercise_map import ExerciseMapError
 from .settings import CONFIG_TEMPLATE, Options, Settings
@@ -48,6 +50,8 @@ examples:
   jefit2garmin --since 2026-01-01 --until 2026-03-31
   jefit2garmin --since 2026-01-01 --dry-run      show what would change
   jefit2garmin --dry-run                         first run: fill exercise_map.toml to review, sync nothing
+  jefit2garmin --latest --dry-run                the most recent workout only
+  jefit2garmin --garmin-login                    log in to Garmin and save the login tokens
   jefit2garmin --refresh-caches                  get new copies of the exercise lists and routines
   jefit2garmin --reset                           start again from a clean slate
 """
@@ -75,6 +79,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--date", type=date.fromisoformat, help="sync one day (YYYY-MM-DD)")
     parser.add_argument("--since", type=date.fromisoformat, help="first day to sync (inclusive)")
     parser.add_argument("--until", type=date.fromisoformat, help="last day to sync (inclusive)")
+    parser.add_argument("--latest", action="store_true", help="sync only the most recent Jefit workout")
+    parser.add_argument(
+        "--no-wait",
+        action="store_true",
+        help="sync workouts even if they ended less than sync_delay_minutes ago",
+    )
+    parser.add_argument(
+        "--garmin-login",
+        action="store_true",
+        help="ask for the Garmin email, password and MFA code, save only the login tokens, then stop",
+    )
     parser.add_argument(
         "--dry-run",
         action="store_true",
@@ -104,10 +119,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--reset doesn't sync; run it on its own (with --yes or --dry-run if wanted)")
     if args.date and (args.since or args.until):
         parser.error("--date can't be combined with --since or --until")
+    if args.latest and (args.date or args.since or args.until):
+        parser.error("--latest can't be combined with --date, --since or --until")
     since, until = (args.date, args.date) if args.date else (args.since, args.until)
     if since and until and since > until:
         parser.error("--since is after --until")
-    if not args.config.exists():
+    if args.garmin_login:
+        return garmin_login(args.config)
+    if not args.config.exists() and "JEFIT_USERNAME" not in os.environ:
         return create_config(args.config, reset=args.reset)
 
     try:
@@ -126,6 +145,8 @@ def main(argv: list[str] | None = None) -> int:
         options = Options(
             since=since,
             until=until,
+            latest=args.latest,
+            no_wait=args.no_wait,
             dry_run=args.dry_run,
             assume_yes=args.yes,
             overwrite_garmin_edits=args.overwrite_garmin_edits,
@@ -167,6 +188,44 @@ def start_log(log_dir: Path) -> Path:
     log.setLevel(logging.DEBUG)
     log.propagate = False  # the console gets its own output; don't print log lines twice
     return path
+
+
+# --- --garmin-login --------------------------------------------------------------------------------
+
+
+def garmin_login(
+    config_file: Path,
+    *,
+    ask: Callable[[str], str] = input,
+    ask_secret: Callable[[str], str] = getpass.getpass,
+) -> int:
+    """--garmin-login: log in by hand and save the tokens that later runs use.
+
+    The email, password and MFA code are only asked for here and never stored. One attempt: a
+    refused login is reported, not repeated.
+
+    Returns:
+        The exit code.
+    """
+    if ask is input and not sys.stdin.isatty():
+        print("error: --garmin-login needs a terminal to type the password and the MFA code in", file=sys.stderr)
+        return 2
+    token_dir = config_file.resolve().parent / "state" / "garmin_tokens"  # Settings.garmin_token_dir
+    print("The password isn't shown while you type, and isn't saved.")
+    client = GarminClient(
+        ask("Garmin email: ").strip(),
+        ask_secret("Garmin password: "),
+        token_dir,
+        prompt_mfa=lambda: ask("Garmin MFA code: ").strip(),
+    )
+    try:
+        client.login()
+    except GarminError as exc:
+        print(f"error: {exc}\nNot retried. Too many attempts can lock the account: check the cause first.",
+              file=sys.stderr)
+        return 2
+    print(f"Logged in. Tokens saved in {token_dir}")
+    return 0
 
 
 # --- first run -------------------------------------------------------------------------------------
