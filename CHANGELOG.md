@@ -9,6 +9,18 @@ Version numbers are MAJOR.MINOR.PATCH:
 - **MINOR** (1.0.x → 1.1.0): new features. Existing settings and files keep working.
 - **MAJOR** (1.x → 2.0.0): something in `userdata/` has to change. The entry says what.
 
+## Fork changes, on top of 1.1.1 — 2027-01-01
+
+- Runs in Docker on a schedule; settings and the Jefit login can come from the environment. See
+  README.it.md (Italian).
+- `--garmin-login` saves only the login tokens. With no Garmin password in `config.toml`, a login
+  with password is never tried.
+- **Activities are no longer created unless `create_activities = true`.**
+- Workouts are synced `sync_delay_minutes` (120) after they end; `--no-wait` skips that.
+- A Jefit response in an unexpected format is an error instead of "no workouts".
+- `--dry-run` lists the target activity, exercises, reps and weights.
+- New: `--latest`, and `not_before` in `[sync]`.
+
 ## 1.1.1 — 2026-12-03
 
 - A Windows program, `jefit2garmin.exe`, experimental: see the README for running it.

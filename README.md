@@ -1,11 +1,14 @@
 # jefit2garmin
 
+> This is a modified fork that runs on a NAS with Docker and never creates activities by default.
+> Instructions in Italian: [README.it.md](README.it.md).
+
 Copies the strength workouts you log in **Jefit** (exercises, sets, reps, weights) into
 **Garmin Connect**.
 
 If your watch recorded the workout, the sets are added to that activity, so it keeps its heart
-rate data and gains the exercise list, reps and weights. If the watch recorded nothing, a new
-strength activity is created for the workout.
+rate data and gains the exercise list, reps and weights. If the watch recorded nothing, the
+workout waits; with `create_activities = true` a new strength activity is created for it.
 
 > Jefit has no public API. jefit2garmin uses the same web requests the Jefit website makes, so
 > it can stop working if Jefit changes their site. See [When something stops working](#when-something-stops-working).
