@@ -20,6 +20,8 @@ Version numbers are MAJOR.MINOR.PATCH:
 - A Jefit response in an unexpected format is an error instead of "no workouts".
 - `--dry-run` lists the target activity, exercises, reps and weights.
 - New: `--latest`, and `not_before` in `[sync]`.
+- Fixed: weights from metric Jefit accounts were sent 2.2 times too high. Jefit sends pounds for
+  every account.
 
 ## 1.1.1 — 2026-12-03
 

@@ -118,7 +118,7 @@ class LogSet:
     index: int | None
     logged_at: datetime | None  # when the set was logged, i.e. when it ended; None in old logs
     reps: int | None
-    weight: float | None  # in the session's unit system
+    weight: float | None  # always pounds, whatever the session's unit system
     duration_s: float | None  # timed and cardio sets
     raw: dict = field(repr=False, compare=False)
 
@@ -130,7 +130,7 @@ class ExerciseLog:
     exercise_id: str
     day_exercise_id: str | None  # links to RoutineExercise.id
     record_type: str | None  # weight_and_reps, reps, duration, reps_and_duration, cardio
-    unit_system: str  # "imperial" (lb) or "metric" (kg)
+    unit_system: str  # "imperial" or "metric": what the app displays, not the unit of `weight`
     logged_at: datetime | None  # first set logged
     sets: tuple[LogSet, ...]
     raw: dict = field(repr=False, compare=False)
@@ -680,7 +680,7 @@ def _exercise_log(log: dict, unit_system: str | None) -> ExerciseLog:
     record_type = log["record_type"]
     log_sets = (log.get("log_sets") if record_type == "cardio" else log["log_sets"]) or []
     if not (log.get("unit_system") or unit_system):
-        raise KeyError("unit_system")  # guessing lb or kg would send wrong weights
+        raise KeyError("unit_system")  # always sent so far; without it the format has changed
     return ExerciseLog(
         exercise_id=log["exercise_id"],
         day_exercise_id=log.get("day_exercise_id"),

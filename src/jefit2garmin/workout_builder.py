@@ -235,12 +235,13 @@ class WorkoutBuilder:
                 category=p.category,
                 name=p.name,
                 reps=p.logged.reps,
-                weight_g=self._grams(p.logged.weight, p.log.unit_system),
+                weight_g=self._grams(p.logged.weight),
             )
         )
 
     @staticmethod
-    def _grams(weight: float | None, unit_system: str) -> float | None:
+    def _grams(weight: float | None) -> float | None:
+        """Jefit sends weights in pounds, also when the account (`unit_system`) is metric."""
         if weight is None:
             return None  # bodyweight and timed sets: Jefit recorded no weight
-        return weight * (1000.0 if unit_system == "metric" else LB_TO_GRAMS)
+        return weight * LB_TO_GRAMS

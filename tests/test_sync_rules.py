@@ -15,9 +15,12 @@ BENCH = "d_000000000026"
 
 
 def jefit_session(ended: datetime, session_id: int = 1):
-    """A half-hour workout: two bench press sets of 10 x 30 kg."""
+    """A half-hour workout: two bench press sets of 10 x 30 kg.
+
+    Jefit sends pounds (66.1387) even though the account is metric.
+    """
     start = ended - timedelta(minutes=30)
-    sets = [{"index": i, "date": int(t.timestamp()), "reps": 10, "weight": 30}
+    sets = [{"index": i, "date": int(t.timestamp()), "reps": 10, "weight": 66.1387}
             for i, t in enumerate((start + timedelta(minutes=5), ended))]
     return _session({
         "id": session_id, "date": int(start.timestamp()), "total_time": 1800, "unit_system": "metric",
