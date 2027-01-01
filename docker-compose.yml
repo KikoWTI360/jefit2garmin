@@ -5,7 +5,12 @@
 #   docker compose up -d                          start the scheduler, if .env has COMPOSE_PROFILES=scheduler
 
 x-app: &app
-  build: .
+  build:
+    context: .
+    network: host
+  # The host's network, because DNS doesn't work on Docker's own network on some NAS setups.
+  # The app only makes outgoing connections; it opens no ports.
+  network_mode: host
   image: jefit2garmin:local
   env_file: .env
   environment:
