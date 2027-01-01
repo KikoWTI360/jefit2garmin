@@ -212,18 +212,32 @@ def garmin_login(
         return 2
     token_dir = config_file.resolve().parent / "state" / "garmin_tokens"  # Settings.garmin_token_dir
     print("The password isn't shown while you type, and isn't saved.")
+    email, password = ask("Garmin email: ").strip(), ask_secret("Garmin password: ")
+    if not email or not password:
+        print("error: the email or the password was empty; no login was tried", file=sys.stderr)
+        return 2
+    log_file = start_log(config_file.resolve().parent / "logs")
+    library = logging.getLogger("garminconnect")  # says which login method failed, and why
+    library.setLevel(logging.WARNING)
+    library.addHandler(log.handlers[-1])
+    log.info("=== jefit2garmin %s: Garmin login", VERSION)
+    print("Logging in; this can take a minute...")
     client = GarminClient(
-        ask("Garmin email: ").strip(),
-        ask_secret("Garmin password: "),
+        email,
+        password,
         token_dir,
         prompt_mfa=lambda: ask("Garmin MFA code: ").strip(),
     )
     try:
         client.login()
     except GarminError as exc:
-        print(f"error: {exc}\nNot retried. Too many attempts can lock the account: check the cause first.",
-              file=sys.stderr)
+        log.error("%s", exc)
+        print(f"error: {exc}\nNot retried. Too many attempts can lock the account: check the cause first.\n"
+              f"Details in {log_file}", file=sys.stderr)
         return 2
+    finally:
+        library.removeHandler(log.handlers[-1])
+    log.info("Garmin login done; tokens saved")
     print(f"Logged in. Tokens saved in {token_dir}")
     return 0
 

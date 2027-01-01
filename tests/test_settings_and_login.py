@@ -89,3 +89,18 @@ def test_garmin_login_stores_no_password(tmp_path, monkeypatch):
     config = tmp_path / "config.toml"
     assert cli.garmin_login(config, ask=lambda _: "me@example.com", ask_secret=lambda _: "s3cret-value") == 0
     assert not any(b"s3cret-value" in p.read_bytes() for p in tmp_path.rglob("*") if p.is_file())
+
+
+def test_garmin_login_with_nothing_typed_is_not_sent(tmp_path, monkeypatch):
+    monkeypatch.setattr(garmin.Garmin, "login", lambda *a: pytest.fail("tried to log in"))
+    assert cli.garmin_login(tmp_path / "config.toml", ask=lambda _: "me@example.com", ask_secret=lambda _: "") == 2
+
+
+def test_garmin_login_logs_why_it_failed(tmp_path, monkeypatch):
+    def refused(self, tokenstore):
+        raise GarminConnectAuthenticationError("401 Unauthorized")
+
+    monkeypatch.setattr(garmin.Garmin, "login", refused)
+    assert cli.garmin_login(tmp_path / "config.toml", ask=lambda _: "me@example.com", ask_secret=lambda _: "s3cret") == 2
+    logged = (tmp_path / "logs" / "jefit2garmin.log").read_text(encoding="utf-8")
+    assert "401 Unauthorized" in logged and "s3cret" not in logged
